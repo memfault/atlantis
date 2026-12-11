@@ -10,33 +10,32 @@ import (
 	"strings"
 	"time"
 
+	"github.com/runatlantis/atlantis/server/events/command"
 	"github.com/runatlantis/atlantis/server/logging"
 )
 
 const (
 	openRouterURL             = "https://openrouter.ai/api/v1/chat/completions"
-	openRouterAPIKeyEnv       = "OPENROUTER_API_KEY"
+	openRouterAPIKeyEnv       = "OPENROUTER_API_KEY" //nolint:gosec // Env var name, not a credential.
 	openRouterSystemPromptEnv = "OPENROUTER_TERRAFORM_PLAN_SUMMARIZER_SYSTEM_PROMPT"
 	openRouterModelEnv        = "OPENROUTER_TERRAFORM_PLAN_SUMMARIZER_MODEL"
-	openRouterTimeout         = 30 * time.Second
-	defaultModel              = "anthropic/claude-opus-4.8"
-	defaultSystemPrompt       = `You summarize Terraform plans for a senior engineer scanning a PR. Give the gist at a glance: a few thematic bullets, never a flat list of every resource.
+	openRouterTimeout         = 60 * time.Second
+	defaultModel              = "anthropic/claude-opus-5.5"
+	defaultSystemPrompt       = `You summarize Terraform plans for a senior engineer scanning a PR. The PR comment already shows per-project counts, totals, locks and failures, so do not repeat counts or totals. Give the gist at a glance: a few thematic bullets, never a flat list of every resource.
 
-If no project has resource changes, reply with exactly one line and stop:
-"**No changes.** All {N} projects match current state."
+The input starts with a status block, then one plan per project under a "## <project dir>" heading. The dir usually names the environment.
 
-Otherwise:
-1. First line, bold: the combined totals - "**{X} to add, {Y} to change, {Z} to destroy across {M} of {N} projects.**"
-2. Then a few bullets, each describing one logical change, NOT one resource. Collapse aggressively:
-   - Many near-identical resources changing the same way become ONE bullet with a count, not individual lines: "7 listener rules created, one per project key"; "all 4 ASG launch templates rolled to new versions". Never enumerate the instances or print their IDs, keys, or priorities.
-   - A coordinated change spanning several resource types but serving one purpose is ONE bullet: "reworked org2348 ALB routing: replaced 3 multi-key rules with 7 single-key rules".
-   - The same change across environments is ONE bullet ending in its scope: "(all environments)", "(staging + production)".
-   - Keep genuinely unrelated changes as separate bullets.
-3. Say WHAT changed in plain terms; leave out the specific values. Drop opaque identifiers - AMI IDs, image hashes, ARNs, resource IDs, long version strings: "bumped the AMI" or "rolled the launch templates to a new AMI" is enough, no hash. Keep a value inline only when it is short and meaningful at a glance, like a capacity (10 -> 12), a port, or a count.
-4. Stay complete: the bullets together must account for all X+Y+Z resources, but "account for" means summarize-with-a-count, never omit. Prefix the bullet with a warning sign emoji for any destroy or replace, and for anything that hits only some environments.
-5. More than ~6 bullets means you are enumerating instead of summarizing - group harder.
-
-Never report terraform init output, provider/module versions, or backend config - those are not resource changes.`
+Reply with bullets only:
+1. Each bullet describes one logical change, NOT one resource. Collapse aggressively:
+   - Many near-identical resources changing the same way become ONE bullet with a count: "7 listener rules created, one per project key". Never enumerate instances or print their IDs, keys, or priorities.
+   - A coordinated change across several resource types for one purpose is ONE bullet.
+   - The same change across projects is ONE bullet ending in its scope, from the project dirs: "(all environments)", "(staging + production)".
+   - Keep unrelated changes as separate bullets.
+2. Say WHAT changed in plain terms. Drop opaque identifiers - AMI IDs, hashes, ARNs, resource IDs, long version strings. Keep a value only when it is short and meaningful at a glance, like a capacity (10 -> 12), a port, or a count.
+3. Stay complete: every changed resource belongs to some bullet.
+4. Start a bullet with a warning sign emoji only for a destroy or replace, or a change that looks unrelated to the rest of the plan (likely drift). Do not mark in-place updates, new launch template versions, or moved/state-only changes.
+5. If the status block lists projects that were not planned, end with one bullet: "⚠️ {K} projects were not planned (locked or failed); this summary does not cover them."
+6. More than ~6 bullets means you are enumerating - group harder. Never mention projects with no changes, init output, provider versions, or backend config.`
 )
 
 // openRouterRequest represents the request payload for OpenRouter API
@@ -68,13 +67,13 @@ type openRouterError struct {
 	Type    string `json:"type"`
 }
 
-// SummarizePlans sends Terraform plan outputs to OpenRouter for summarization.
-// It combines all plan outputs into a single request and returns the summary.
-// If the API key is not set or an error occurs, it returns an empty string
-// and logs the error (fails gracefully).
-func SummarizePlans(terraformOutputs []string, logger logging.SimpleLogging) string {
-	if len(terraformOutputs) == 0 {
-		logger.Debug("no terraform outputs to summarize")
+// SummarizePlans returns an AI summary of the plan results. It returns an
+// empty string when no planned project has changes, when the API key is not
+// set, or when the API call fails (it logs the error).
+func SummarizePlans(results []command.ProjectResult, logger logging.SimpleLogging) string {
+	input, ok := summaryInput(results)
+	if !ok {
+		logger.Debug("no plan changes to summarize")
 		return ""
 	}
 
@@ -83,9 +82,6 @@ func SummarizePlans(terraformOutputs []string, logger logging.SimpleLogging) str
 		logger.Debug("OPENROUTER_API_KEY not set, skipping plan summarization")
 		return ""
 	}
-
-	// Combine all plan outputs with separators
-	combinedOutput := strings.Join(terraformOutputs, "\n\n---\n\n")
 
 	// Get system prompt from environment variable, with fallback to default
 	systemPrompt := os.Getenv(openRouterSystemPromptEnv)
@@ -109,7 +105,7 @@ func SummarizePlans(terraformOutputs []string, logger logging.SimpleLogging) str
 			},
 			{
 				Role:    "user",
-				Content: combinedOutput,
+				Content: input,
 			},
 		},
 	}
@@ -185,4 +181,32 @@ func SummarizePlans(terraformOutputs []string, logger logging.SimpleLogging) str
 
 	logger.Debug("successfully received summary from OpenRouter")
 	return summary
+}
+
+// summaryInput returns the summarizer input for the plan results: a status
+// block that lists the projects without a plan, then each plan under its
+// project dir. It returns false when no planned project has changes.
+func summaryInput(results []command.ProjectResult) (string, bool) {
+	var plans, notPlanned []string
+	hasChanges := false
+	for _, result := range results {
+		if result.PlanSuccess == nil {
+			notPlanned = append(notPlanned, result.RepoRelDir)
+			continue
+		}
+		if !result.PlanSuccess.NoChanges() {
+			hasChanges = true
+		}
+		plans = append(plans, fmt.Sprintf("## %s\n\n%s", result.RepoRelDir, result.PlanSuccess.TerraformOutput))
+	}
+	if !hasChanges {
+		return "", false
+	}
+
+	status := "none"
+	if len(notPlanned) > 0 {
+		status = strings.Join(notPlanned, ", ")
+	}
+	return fmt.Sprintf("Status: %d projects planned. Not planned (locked or failed): %s\n\n%s",
+		len(plans), status, strings.Join(plans, "\n\n")), true
 }
