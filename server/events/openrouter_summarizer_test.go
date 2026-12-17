@@ -57,8 +57,9 @@ func TestSummaryInput_SkipsWhenNoPlanHasChanges(t *testing.T) {
 
 func TestSummarizePlans_SkipsWhenNoPlanHasChanges(t *testing.T) {
 	t.Setenv(openRouterAPIKeyEnv, "unused")
-	summary := SummarizePlans([]command.ProjectResult{planResult("staging/web", unchangedPlan)}, PullContext{}, logging.NewNoopLogger(t))
+	summary, cost := SummarizePlans([]command.ProjectResult{planResult("staging/web", unchangedPlan)}, PullContext{}, logging.NewNoopLogger(t))
 	Equals(t, "", summary)
+	Equals(t, 0.0, cost)
 }
 
 func TestSummaryInput_StartsWithPullRequest(t *testing.T) {
@@ -83,4 +84,15 @@ func TestSummaryInput_LeavesOutPullRequestWithoutUsableDiff(t *testing.T) {
 		Assert(t, ok, "expected input")
 		Assert(t, strings.HasPrefix(input, "Status: "), "expected no pull request section")
 	}
+}
+
+func TestFormatSummary_LinksSummarizerAndGivesCost(t *testing.T) {
+	Equals(t, "### Plan Summary\n\n- Update 2 ASGs (staging)\n\n<sub><i>Summary by [openrouter_summarizer.go]("+
+		summarizerSourceURL+"). Run cost: $0.02.</i></sub>", formatSummary("- Update 2 ASGs (staging)", 0.0184))
+}
+
+func TestFormatSummary_SmallOrUnknownCost(t *testing.T) {
+	link := "Summary by [openrouter_summarizer.go](" + summarizerSourceURL + ")."
+	Equals(t, "### Plan Summary\n\ns\n\n<sub><i>"+link+" Run cost: under $0.01.</i></sub>", formatSummary("s", 0.004))
+	Equals(t, "### Plan Summary\n\ns\n\n<sub><i>"+link+"</i></sub>", formatSummary("s", 0))
 }

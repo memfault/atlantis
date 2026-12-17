@@ -21,6 +21,7 @@ const (
 	openRouterSystemPromptEnv = "OPENROUTER_TERRAFORM_PLAN_SUMMARIZER_SYSTEM_PROMPT"
 	openRouterModelEnv        = "OPENROUTER_TERRAFORM_PLAN_SUMMARIZER_MODEL"
 	openRouterTimeout         = 60 * time.Second
+	summarizerSourceURL       = "https://github.com/memfault/atlantis/blob/main/server/events/openrouter_summarizer.go"
 	pullBodyMax               = 4000
 	pullDiffMax               = 60000
 	defaultModel              = "anthropic/claude-opus-5.5"
@@ -71,6 +72,12 @@ type PullDiffGetter interface {
 type openRouterRequest struct {
 	Model    string              `json:"model"`
 	Messages []openRouterMessage `json:"messages"`
+	Usage    openRouterUsageOpts `json:"usage"`
+}
+
+// openRouterUsageOpts asks OpenRouter to report the call's usage and cost
+type openRouterUsageOpts struct {
+	Include bool `json:"include"`
 }
 
 // openRouterMessage represents a message in the chat completion request
@@ -83,6 +90,12 @@ type openRouterMessage struct {
 type openRouterResponse struct {
 	Choices []openRouterChoice `json:"choices"`
 	Error   *openRouterError   `json:"error,omitempty"`
+	Usage   *openRouterUsage   `json:"usage,omitempty"`
+}
+
+// openRouterUsage represents the usage OpenRouter reports for a call
+type openRouterUsage struct {
+	Cost float64 `json:"cost"`
 }
 
 // openRouterChoice represents a choice in the response
@@ -97,20 +110,21 @@ type openRouterError struct {
 }
 
 // SummarizePlans returns an AI summary of the plan results, checked against
-// the pull request. It returns an empty string when no planned project has
+// the pull request, and the call's cost in USD (0 when OpenRouter reports
+// none). It returns an empty string when no planned project has
 // changes, when the API key is not set, or when the API call fails (it logs
 // the error).
-func SummarizePlans(results []command.ProjectResult, pull PullContext, logger logging.SimpleLogging) string {
+func SummarizePlans(results []command.ProjectResult, pull PullContext, logger logging.SimpleLogging) (string, float64) {
 	input, ok := summaryInput(results, pull)
 	if !ok {
 		logger.Debug("no plan changes to summarize")
-		return ""
+		return "", 0
 	}
 
 	apiKey := os.Getenv(openRouterAPIKeyEnv)
 	if apiKey == "" {
 		logger.Debug("OPENROUTER_API_KEY not set, skipping plan summarization")
-		return ""
+		return "", 0
 	}
 
 	// Get system prompt from environment variable, with fallback to default
@@ -138,19 +152,20 @@ func SummarizePlans(results []command.ProjectResult, pull PullContext, logger lo
 				Content: input,
 			},
 		},
+		Usage: openRouterUsageOpts{Include: true},
 	}
 
 	jsonData, err := json.Marshal(reqBody)
 	if err != nil {
 		logger.Warn("failed to marshal OpenRouter request: %s", err)
-		return ""
+		return "", 0
 	}
 
 	// Create HTTP request
 	req, err := http.NewRequest("POST", openRouterURL, bytes.NewBuffer(jsonData))
 	if err != nil {
 		logger.Warn("failed to create OpenRouter request: %s", err)
-		return ""
+		return "", 0
 	}
 
 	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", apiKey))
@@ -167,7 +182,7 @@ func SummarizePlans(results []command.ProjectResult, pull PullContext, logger lo
 	resp, err := client.Do(req)
 	if err != nil {
 		logger.Warn("failed to send request to OpenRouter: %s", err)
-		return ""
+		return "", 0
 	}
 	defer resp.Body.Close()
 
@@ -175,42 +190,46 @@ func SummarizePlans(results []command.ProjectResult, pull PullContext, logger lo
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		logger.Warn("failed to read OpenRouter response: %s", err)
-		return ""
+		return "", 0
 	}
 
 	// Check HTTP status
 	if resp.StatusCode != http.StatusOK {
 		logger.Warn("OpenRouter API returned status %d: %s", resp.StatusCode, string(body))
-		return ""
+		return "", 0
 	}
 
 	// Parse response
 	var openRouterResp openRouterResponse
 	if err := json.Unmarshal(body, &openRouterResp); err != nil {
 		logger.Warn("failed to parse OpenRouter response: %s", err)
-		return ""
+		return "", 0
 	}
 
 	// Check for API errors
 	if openRouterResp.Error != nil {
 		logger.Warn("OpenRouter API error: %s (type: %s)", openRouterResp.Error.Message, openRouterResp.Error.Type)
-		return ""
+		return "", 0
 	}
 
 	// Extract summary from response
 	if len(openRouterResp.Choices) == 0 {
 		logger.Warn("OpenRouter response contained no choices")
-		return ""
+		return "", 0
 	}
 
 	summary := strings.TrimSpace(openRouterResp.Choices[0].Message.Content)
 	if summary == "" {
 		logger.Warn("OpenRouter returned empty summary")
-		return ""
+		return "", 0
 	}
 
 	logger.Debug("successfully received summary from OpenRouter")
-	return summary
+	cost := 0.0
+	if openRouterResp.Usage != nil {
+		cost = openRouterResp.Usage.Cost
+	}
+	return summary, cost
 }
 
 // summaryInput returns the summarizer input for the plan results: the pull
@@ -250,4 +269,16 @@ func summaryInput(results []command.ProjectResult, pull PullContext) (string, bo
 	}
 	return fmt.Sprintf("# Pull request\n\nTitle: %s\n\nDescription:\n%s\n\nDiff:\n%s\n\n# Plans\n\n%s",
 		pull.Title, body, pull.Diff, input), true
+}
+
+// formatSummary returns the PR comment section for a plan summary: the summary,
+// then a footer that links the summarizer's code and gives the call's cost.
+func formatSummary(summary string, cost float64) string {
+	footer := fmt.Sprintf("Summary by [openrouter_summarizer.go](%s).", summarizerSourceURL)
+	if cost >= 0.01 {
+		footer += fmt.Sprintf(" Run cost: $%.2f.", cost)
+	} else if cost > 0 {
+		footer += " Run cost: under $0.01."
+	}
+	return fmt.Sprintf("### Plan Summary\n\n%s\n\n<sub><i>%s</i></sub>", summary, footer)
 }
