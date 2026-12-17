@@ -1013,6 +1013,13 @@ func (g *Client) PullIsMergeable(logger logging.SimpleLogging, repo models.Repo,
 	}
 }
 
+// GetPullRequestDiff returns the pull request's diff.
+func (g *Client) GetPullRequestDiff(logger logging.SimpleLogging, repo models.Repo, num int) (string, error) {
+	logger.Debug("Getting GitHub pull request %d diff", num)
+	diff, _, err := g.client.PullRequests.GetRaw(g.ctx, repo.Owner, repo.Name, num, github.RawOptions{Type: github.Diff})
+	return diff, err
+}
+
 // GetPullRequest returns the pull request.
 func (g *Client) GetPullRequest(logger logging.SimpleLogging, repo models.Repo, num int) (*github.PullRequest, error) {
 	logger.Debug("Getting GitHub pull request %d", num)

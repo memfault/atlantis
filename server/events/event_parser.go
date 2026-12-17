@@ -638,6 +638,7 @@ func (e *EventParser) ParseGithubPull(logger logging.SimpleLogging, pull *github
 
 	pullModel = models.PullRequest{
 		Author:     authorUsername,
+		Title:      pull.GetTitle(),
 		Body:       pull.GetBody(),
 		HeadBranch: headBranch,
 		HeadCommit: commit,
