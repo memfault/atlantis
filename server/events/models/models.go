@@ -243,6 +243,8 @@ type PullRequest struct {
 	HardenedNonPRRefCheckout bool
 	// Author is the username of the pull request author.
 	Author string
+	// Title is the title of the pull request.
+	Title string
 	// Body is the description of the pull request. It may be empty when the VCS
 	// payload omits a description.
 	Body string

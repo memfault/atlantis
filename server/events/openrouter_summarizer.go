@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/runatlantis/atlantis/server/events/command"
+	"github.com/runatlantis/atlantis/server/events/models"
 	"github.com/runatlantis/atlantis/server/logging"
 )
 
@@ -20,10 +21,12 @@ const (
 	openRouterSystemPromptEnv = "OPENROUTER_TERRAFORM_PLAN_SUMMARIZER_SYSTEM_PROMPT"
 	openRouterModelEnv        = "OPENROUTER_TERRAFORM_PLAN_SUMMARIZER_MODEL"
 	openRouterTimeout         = 60 * time.Second
+	pullBodyMax               = 4000
+	pullDiffMax               = 60000
 	defaultModel              = "anthropic/claude-opus-5.5"
 	defaultSystemPrompt       = `You summarize a Terraform plan so an operator can confirm at a glance what "atlantis apply" will do. The PR comment already shows the full plan, counts, locks and failures, so do not repeat counts or totals.
 
-The input starts with a status block, then one plan per project under a "## <project dir>" heading. The dir names the environment.
+The input may start with the pull request: its title, description and diff. Then come the plans: a status block, then one plan per project under a "## <project dir>" heading. The dir names the environment.
 
 Reply with bullets only, usually 1 to 4. Each bullet is one line of at most 15 words, shaped "<Verb> <what> (<scope>)":
 - Verb: the plan's action - Create, Update, Replace, Destroy, Import, or Move.
@@ -35,15 +38,34 @@ Rules:
 2. Group hard. Near-identical resources that change the same way are one bullet with a count. Resources that only follow another change (an ASG that takes a new launch template version, an attachment for a new policy, a record for a new instance) go in that change's bullet. The same change in several projects is one bullet with the combined scope.
 3. Drop identifiers: IDs, ARNs, hashes, AMI IDs, versions, keys. Use a resource's name only when it is short and tells the operator which resource it is.
 4. Every changed resource belongs to some bullet. Leave out projects with no changes, output-only changes, init output and provider versions.
-5. Start a bullet with a warning sign emoji only for Destroy, Replace, or a change that looks unrelated to the rest of the plan (likely drift).
+5. Start a bullet with a warning sign emoji only for Destroy or Replace.
 6. If the status block lists projects that were not planned, end with one bullet: "⚠️ {K} projects were not planned (locked or failed); this summary does not cover them."
 
 Examples:
 - Update 4 web-server launch templates (new user data) and their 4 ASGs (staging)
 - Create replica-lag CloudWatch alarm on the read replica (prod)
 - ⚠️ Destroy 13 at-max CloudWatch alarms and their SNS topic (prod)
-- Update RDS proxy connection borrow timeout 120 -> 20 (all environments)`
+- Update RDS proxy connection borrow timeout 120 -> 20 (all environments)
+
+If the input has a pull request, check every planned change against it; otherwise skip this check. A change is explained when:
+- the diff changes that resource, or a module, variable, file or script that feeds it,
+- the description says to expect it, or
+- it is a new AMI or image on an instance or launch template; we roll those outside PRs.
+
+Put explained changes in the bullets above. Put each unexplained change only in a block after them: a blank line, the line "**⚠️ Not explained by this PR:**", then one bullet per change in the same "<Verb> <what> (<scope>)" shape. These are usually drift that apply would revert, or changes from another PR. Leave the block out when every change is explained, which is the common case. If every change is unexplained, the block is the whole reply.`
 )
+
+// PullContext is the pull request that the plan summary checks plans against.
+type PullContext struct {
+	Title string
+	Body  string
+	Diff  string
+}
+
+// PullDiffGetter gets a pull request's diff.
+type PullDiffGetter interface {
+	GetPullRequestDiff(logger logging.SimpleLogging, repo models.Repo, num int) (string, error)
+}
 
 // openRouterRequest represents the request payload for OpenRouter API
 type openRouterRequest struct {
@@ -74,11 +96,12 @@ type openRouterError struct {
 	Type    string `json:"type"`
 }
 
-// SummarizePlans returns an AI summary of the plan results. It returns an
-// empty string when no planned project has changes, when the API key is not
-// set, or when the API call fails (it logs the error).
-func SummarizePlans(results []command.ProjectResult, logger logging.SimpleLogging) string {
-	input, ok := summaryInput(results)
+// SummarizePlans returns an AI summary of the plan results, checked against
+// the pull request. It returns an empty string when no planned project has
+// changes, when the API key is not set, or when the API call fails (it logs
+// the error).
+func SummarizePlans(results []command.ProjectResult, pull PullContext, logger logging.SimpleLogging) string {
+	input, ok := summaryInput(results, pull)
 	if !ok {
 		logger.Debug("no plan changes to summarize")
 		return ""
@@ -190,10 +213,12 @@ func SummarizePlans(results []command.ProjectResult, logger logging.SimpleLoggin
 	return summary
 }
 
-// summaryInput returns the summarizer input for the plan results: a status
-// block that lists the projects without a plan, then each plan under its
-// project dir. It returns false when no planned project has changes.
-func summaryInput(results []command.ProjectResult) (string, bool) {
+// summaryInput returns the summarizer input for the plan results: the pull
+// request, then a status block that lists the projects without a plan, then
+// each plan under its project dir. It leaves out the pull request when its
+// diff is missing or too large. It returns false when no planned project has
+// changes.
+func summaryInput(results []command.ProjectResult, pull PullContext) (string, bool) {
 	var plans, notPlanned []string
 	hasChanges := false
 	for _, result := range results {
@@ -214,6 +239,15 @@ func summaryInput(results []command.ProjectResult) (string, bool) {
 	if len(notPlanned) > 0 {
 		status = strings.Join(notPlanned, ", ")
 	}
-	return fmt.Sprintf("Status: %d projects planned. Not planned (locked or failed): %s\n\n%s",
-		len(plans), status, strings.Join(plans, "\n\n")), true
+	input := fmt.Sprintf("Status: %d projects planned. Not planned (locked or failed): %s\n\n%s",
+		len(plans), status, strings.Join(plans, "\n\n"))
+	if pull.Diff == "" || len(pull.Diff) > pullDiffMax {
+		return input, true
+	}
+	body := pull.Body
+	if len(body) > pullBodyMax {
+		body = strings.ToValidUTF8(body[:pullBodyMax], "")
+	}
+	return fmt.Sprintf("# Pull request\n\nTitle: %s\n\nDescription:\n%s\n\nDiff:\n%s\n\n# Plans\n\n%s",
+		pull.Title, body, pull.Diff, input), true
 }
