@@ -274,7 +274,7 @@ func summaryInput(results []command.ProjectResult, pull PullContext) (string, bo
 // formatSummary returns the PR comment section for a plan summary: the summary,
 // then a footer that links the summarizer's code and gives the call's cost.
 func formatSummary(summary string, cost float64) string {
-	footer := fmt.Sprintf("Summary by [openrouter_summarizer.go](%s).", summarizerSourceURL)
+	footer := fmt.Sprintf("Summary by nRF Cloud's custom [openrouter_summarizer.go](%s).", summarizerSourceURL)
 	if cost >= 0.01 {
 		footer += fmt.Sprintf(" Run cost: $%.2f.", cost)
 	} else if cost > 0 {
